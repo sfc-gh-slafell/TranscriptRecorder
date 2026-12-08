@@ -12,7 +12,7 @@ import tempfile
 import time
 import urllib.request
 import urllib.error
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -52,6 +52,13 @@ from gui.calendar_integration import (
     _HAS_GOOGLE, CalendarConfig, calendar_config_from_dict,
     filter_events,
 )
+from gui.meeting_prompt import (
+    DEFAULT_LEAD_MINUTES, SNOOZE_MINUTES, MeetingCandidate, PromptScheduler,
+)
+
+PROMPT_REFRESH_MINUTES = 10  # how often to re-fetch today's events for prompts
+PROMPT_MAX_TICK_SECONDS = 30  # upper bound between prompt checks (wake recovery)
+PROMPT_WAKE_GAP_SECONDS = 120  # a tick gap this long is treated as sleep/wake
 
 
 class DropDownComboBox(QComboBox):
@@ -136,6 +143,20 @@ class TranscriptRecorderApp(QMainWindow):
         self._calendar_date_iso: Optional[str] = None  # ISO date of last fetch
         self._calendar_events_dialog: Optional[QDialog] = None  # Open events dialog ref
         self._calendar_fetch_silent: bool = False  # True when auto-fetching on launch
+
+        # Meeting-start prompt state (see gui/meeting_prompt.py)
+        self._prompt_scheduler = PromptScheduler()
+        self._prompt_lead_minutes = DEFAULT_LEAD_MINUTES
+        self._prompt_running = False  # True while the prompt timer is armed
+        self._prompt_timer: Optional[QTimer] = None
+        self._prompt_worker: Optional[CalendarFetchWorker] = None  # dedicated; never touches the picker cache
+        self._prompt_events: list = []  # today's raw events used for prompts
+        self._prompt_events_date: Optional[str] = None
+        self._prompt_next_fetch_at: Optional[datetime] = None
+        self._prompt_fail_count = 0
+        self._prompt_last_tick: Optional[datetime] = None
+        self._prompt_dialog_open = False
+        self._quitting = False  # True when the user explicitly chose Quit
         
         # Setup UI
         self._setup_window()
@@ -1009,6 +1030,17 @@ class TranscriptRecorderApp(QMainWindow):
         self._calendar_sign_out_action.triggered.connect(self._on_calendar_sign_out)
         self._calendar_sign_out_action.setVisible(False)
         google_cal_menu.addAction(self._calendar_sign_out_action)
+
+        google_cal_menu.addSeparator()
+        self._calendar_prompt_action = QAction("Prompt Before Meetings", self)
+        self._calendar_prompt_action.setMenuRole(QAction.MenuRole.NoRole)
+        self._calendar_prompt_action.setCheckable(True)
+        self._calendar_prompt_action.setToolTip(
+            "Ask whether to start the transcript shortly before calendar "
+            "meetings that have a join link"
+        )
+        self._calendar_prompt_action.triggered.connect(self._on_calendar_prompt_toggled)
+        google_cal_menu.addAction(self._calendar_prompt_action)
         
         # Maintenance menu
         maint_menu = menubar.addMenu("Maintenance")
@@ -1085,15 +1117,38 @@ class TranscriptRecorderApp(QMainWindow):
         
         tray_menu = QMenu()
         show_action = tray_menu.addAction("Show Window")
-        show_action.triggered.connect(self.show)
+        show_action.triggered.connect(self._bring_to_front)
         
         tray_menu.addSeparator()
         
         quit_action = tray_menu.addAction("Quit")
-        quit_action.triggered.connect(self.close)
+        quit_action.triggered.connect(self._quit_app)
         
         self.tray_icon.setContextMenu(tray_menu)
+        self.tray_icon.activated.connect(self._on_tray_activated)
         self.tray_icon.show()
+
+    def _on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self._bring_to_front()
+
+    def _bring_to_front(self):
+        """Show, un-minimise, raise and activate the main window."""
+        self.setWindowState(
+            (self.windowState() & ~Qt.WindowState.WindowMinimized)
+            | Qt.WindowState.WindowActive
+        )
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _quit_app(self):
+        """Explicit quit from the tray menu: bypasses hide-to-tray."""
+        self._quitting = True
+        if self.close():
+            QApplication.quit()
+        else:
+            self._quitting = False
         
     def _load_config(self):
         """Load application configuration.
@@ -3303,6 +3358,7 @@ class TranscriptRecorderApp(QMainWindow):
                 self._start_calendar_fetch(silent=True)
         else:
             logger.debug("Calendar: integration not configured or packages missing")
+        self._sync_meeting_prompt()
 
     def _update_calendar_button_visibility(self):
         """Show/hide the calendar button and Sign Out action based on config state."""
@@ -3396,6 +3452,7 @@ class TranscriptRecorderApp(QMainWindow):
         # Auth succeeded — a token now exists, so show Sign Out
         if self._calendar_config and self._calendar_config.has_token():
             self._calendar_sign_out_action.setVisible(True)
+            self._sync_meeting_prompt()
 
         # Apply default filters for the status message
         filtered = filter_events(raw_events)
@@ -3581,6 +3638,322 @@ class TranscriptRecorderApp(QMainWindow):
         self._set_status(f"Loaded: {name}", "info")
         logger.info(f"Calendar: populated meeting details from '{name}'")
 
+    # ------------------------------------------------------------------
+    # Meeting-start prompt
+    # ------------------------------------------------------------------
+
+    def _prompt_settings(self) -> dict:
+        raw = (self.config or {}).get("calendar_prompt", {})
+        return raw if isinstance(raw, dict) else {}
+
+    def _prompt_ready(self) -> bool:
+        """Prompting is enabled and calendar is configured and signed in."""
+        return (
+            bool(self._prompt_settings().get("enabled"))
+            and self._calendar_config is not None
+            and self._calendar_config.is_ready()
+            and self._calendar_config.has_token()
+        )
+
+    def _prompt_now(self) -> datetime:
+        return datetime.now(timezone.utc).astimezone()
+
+    def _prompt_source_keys(self) -> list:
+        return [k for k in self._discovered_sources if k != MANUAL_RECORDING_KEY]
+
+    def _sync_meeting_prompt(self):
+        """Start or stop the prompt machinery to match config and sign-in state."""
+        enabled = bool(self._prompt_settings().get("enabled"))
+        self._calendar_prompt_action.blockSignals(True)
+        self._calendar_prompt_action.setChecked(enabled)
+        self._calendar_prompt_action.blockSignals(False)
+
+        if not self._prompt_ready():
+            self._stop_meeting_prompt()
+            return
+
+        try:
+            lead = int(self._prompt_settings().get("lead_minutes", DEFAULT_LEAD_MINUTES))
+        except (TypeError, ValueError):
+            lead = DEFAULT_LEAD_MINUTES
+        lead = max(0, min(30, lead))
+
+        if self._prompt_running and lead == self._prompt_lead_minutes:
+            return
+        self._prompt_lead_minutes = lead
+        self._prompt_scheduler = PromptScheduler(lead_minutes=lead)
+        self._prompt_running = True
+        self._prompt_events = []
+        self._prompt_events_date = self._prompt_now().date().isoformat()
+        self._prompt_next_fetch_at = None
+        self._prompt_fail_count = 0
+        self._prompt_last_tick = None
+        logger.info(f"Meeting prompt: enabled (lead {lead} min)")
+        self._request_prompt_refresh(force=True)
+        self._schedule_prompt_tick()
+
+    def _stop_meeting_prompt(self):
+        if self._prompt_timer is not None:
+            self._prompt_timer.stop()
+        if self._prompt_running:
+            logger.info("Meeting prompt: stopped")
+        self._prompt_running = False
+        self._prompt_events = []
+        self._prompt_events_date = None
+        self._prompt_scheduler.reset()
+
+    def _schedule_prompt_tick(self, retry_soon: bool = False):
+        if not self._prompt_running:
+            return
+        if self._prompt_timer is None:
+            self._prompt_timer = QTimer(self)
+            self._prompt_timer.setSingleShot(True)
+            self._prompt_timer.timeout.connect(self._on_prompt_tick)
+        now = self._prompt_now()
+        if retry_soon:
+            seconds = 5.0
+        else:
+            nxt = self._prompt_scheduler.next_due_time(
+                self._prompt_events, now, self._prompt_source_keys(),
+            )
+            seconds = PROMPT_MAX_TICK_SECONDS if nxt is None else (nxt - now).total_seconds()
+        seconds = max(1.0, min(float(PROMPT_MAX_TICK_SECONDS), seconds))
+        self._prompt_timer.start(int(seconds * 1000))
+
+    def _on_prompt_tick(self):
+        if not self._prompt_ready():
+            self._stop_meeting_prompt()
+            return
+
+        now = self._prompt_now()
+        slept = (
+            self._prompt_last_tick is not None
+            and (now - self._prompt_last_tick).total_seconds() > PROMPT_WAKE_GAP_SECONDS
+        )
+        self._prompt_last_tick = now
+
+        today = now.date().isoformat()
+        if self._prompt_events_date != today:
+            self._prompt_events = []
+            self._prompt_events_date = today
+            self._prompt_scheduler.reset()
+            self._request_prompt_refresh(force=True)
+        elif slept:
+            self._request_prompt_refresh(force=True)
+        else:
+            self._request_prompt_refresh()
+
+        retry_soon = False
+        if not self.is_recording and not self._prompt_dialog_open:
+            due = self._prompt_scheduler.due(
+                self._prompt_events, now, self._prompt_source_keys(),
+            )
+            if due:
+                if QApplication.activeModalWidget() is not None or self._closing:
+                    retry_soon = True
+                else:
+                    self._show_meeting_prompt(due[0])
+        self._schedule_prompt_tick(retry_soon=retry_soon)
+
+    def _request_prompt_refresh(self, force: bool = False):
+        """Fetch today's events for prompts with a dedicated, non-interactive worker."""
+        if self._prompt_worker is not None and self._prompt_worker.isRunning():
+            return
+        now = self._prompt_now()
+        if (
+            not force
+            and self._prompt_next_fetch_at is not None
+            and now < self._prompt_next_fetch_at
+        ):
+            return
+        worker = CalendarFetchWorker(self._calendar_config, interactive=False, parent=self)
+        worker.raw_events_ready.connect(self._on_prompt_events_ready)
+        worker.error.connect(self._on_prompt_fetch_error)
+        self._prompt_worker = worker
+        worker.start()
+
+    def _on_prompt_events_ready(self, raw_events: list, _timestamp: str, date_iso: str):
+        if not self._prompt_running:
+            return
+        self._prompt_events = raw_events
+        self._prompt_events_date = date_iso
+        self._prompt_fail_count = 0
+        self._prompt_next_fetch_at = self._prompt_now() + timedelta(minutes=PROMPT_REFRESH_MINUTES)
+        logger.info(f"Meeting prompt: loaded {len(raw_events)} event(s) for {date_iso}")
+        if self._prompt_timer is not None:
+            self._prompt_timer.start(1000)
+
+    def _on_prompt_fetch_error(self, message: str):
+        self._prompt_fail_count += 1
+        delay_min = min(30, 2 ** self._prompt_fail_count)
+        self._prompt_next_fetch_at = self._prompt_now() + timedelta(minutes=delay_min)
+        logger.warning(
+            f"Meeting prompt: calendar refresh failed ({message}); "
+            f"retrying in {delay_min} min"
+        )
+        if self._prompt_fail_count == 1:
+            if "sign-in required" in message:
+                self.statusBar().showMessage(
+                    "Meeting prompts paused - sign in to Google Calendar again"
+                )
+            else:
+                self.statusBar().showMessage("Meeting prompts: calendar refresh failed")
+
+    def _show_meeting_prompt(self, cand: MeetingCandidate):
+        from gui.calendar_dialogs import MeetingPromptDialog
+
+        self._prompt_dialog_open = True
+        try:
+            was_active = self.isActiveWindow()
+            self._bring_to_front()
+            QApplication.alert(self)
+            if not was_active and hasattr(self, 'tray_icon') and self.tray_icon.isVisible():
+                self.tray_icon.showMessage(APP_NAME, f"Starting soon: {cand.name}")
+
+            sources = [
+                (k, self._discovered_sources[k].get("display_name", k))
+                for k in cand.source_keys if k in self._discovered_sources
+            ]
+            dlg = MeetingPromptDialog(
+                cand, sources, snooze_minutes=SNOOZE_MINUTES, parent=self,
+            )
+            dlg.exec()
+            action = dlg.result_action
+            source_key = dlg.selected_source_key()
+        finally:
+            self._prompt_dialog_open = False
+
+        if action == "start":
+            self._prompt_scheduler.mark_handled(cand.key)
+            self._start_recording_from_prompt(cand, source_key)
+        elif action == "skip":
+            self._prompt_scheduler.mark_handled(cand.key)
+            logger.info(f"Meeting prompt: skipped '{cand.name}'")
+        else:
+            self._prompt_scheduler.snooze(cand, self._prompt_now())
+            logger.info(f"Meeting prompt: snoozed '{cand.name}'")
+
+    def _session_has_content(self) -> bool:
+        return bool(
+            self.snapshot_count > 0
+            or self.transcript_text.toPlainText().strip()
+            or self._transcript_modified
+            or self.meeting_details_dirty
+        )
+
+    def _start_recording_from_prompt(self, cand: MeetingCandidate, source_key: Optional[str]):
+        """Prepare a fresh session for the calendar event and start auto capture."""
+        from gui.calendar_integration import parse_event_for_meeting
+
+        if self.is_recording:
+            return
+        if not source_key or source_key not in self._discovered_sources:
+            ThemedMessageDialog.warning(
+                self, "Source Unavailable",
+                "No installed capture source is available for this meeting.",
+            )
+            return
+        if not self._has_accessibility:
+            ThemedMessageDialog.warning(
+                self, "Accessibility Required",
+                "Accessibility permission is required to capture meeting "
+                "transcripts. Grant it under Maintenance > Permissions, then "
+                "start the recording manually.",
+            )
+            return
+
+        has_session = self.recorder_instance is not None or self.current_recording_path is not None
+        if has_session:
+            if self._session_has_content() and not ThemedMessageDialog.question(
+                self, "Replace Current Session",
+                f"A session with content is open. Start a new session for "
+                f"\"{cand.name}\"? The current session will be closed "
+                f"(saved files stay on disk).",
+            ):
+                return
+            self._on_reset_recording()
+            if self.recorder_instance is not None or self.current_recording_path is not None:
+                return
+
+        idx = self.app_combo.findData(source_key)
+        if idx < 0:
+            ThemedMessageDialog.warning(
+                self, "Source Unavailable",
+                "The capture source for this meeting is not in the source list.",
+            )
+            return
+        self.app_combo.setCurrentIndex(idx)
+        if self.selected_app_key != source_key:
+            self._on_app_changed(idx)
+
+        self._on_new_recording()
+        if self.recorder_instance is None:
+            logger.warning(f"Meeting prompt: could not prepare a session for '{cand.name}'")
+            return
+
+        self._on_calendar_event_selected(parse_event_for_meeting(cand.event))
+        self._on_start_recording()
+        if self.is_recording:
+            logger.info(f"Meeting prompt: recording started for '{cand.name}' ({source_key})")
+        else:
+            self._set_status("Session ready - recording did not start", "warn")
+
+    def _on_calendar_prompt_toggled(self, checked: bool):
+        """Persist the 'Prompt Before Meetings' setting."""
+        if checked and not (
+            self._calendar_config is not None
+            and self._calendar_config.is_ready()
+            and self._calendar_config.has_token()
+        ):
+            ThemedMessageDialog.info(
+                self, "Google Calendar Required",
+                "Meeting prompts need Google Calendar to be enabled and signed "
+                "in. Enable it under Integrations > Google Calendar > "
+                "Configuration, then click the calendar button once to sign in.",
+            )
+            self._calendar_prompt_action.blockSignals(True)
+            self._calendar_prompt_action.setChecked(False)
+            self._calendar_prompt_action.blockSignals(False)
+            return
+
+        try:
+            with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
+                config_data = json.load(f)
+            section = config_data.get("calendar_prompt")
+            if not isinstance(section, dict):
+                section = {"lead_minutes": DEFAULT_LEAD_MINUTES}
+            section["enabled"] = checked
+            config_data["calendar_prompt"] = section
+            with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
+                json.dump(config_data, f, indent=2)
+            self.config = config_data
+        except Exception as e:
+            logger.error(f"Config: failed to save calendar_prompt: {e}")
+            ThemedMessageDialog.critical(self, "Error", f"Failed to save setting: {e}")
+            return
+
+        self._sync_meeting_prompt()
+        if checked:
+            if hasattr(self, 'tray_icon') and self.tray_icon.isVisible():
+                note = (
+                    "Closing the window now keeps the app running in the menu "
+                    "bar so prompts can appear. Use Quit from the menu bar "
+                    "icon to exit."
+                )
+            else:
+                note = (
+                    "No menu bar icon is available, so prompts only appear "
+                    "while this window is open."
+                )
+            ThemedMessageDialog.info(
+                self, "Meeting Prompts Enabled",
+                f"You'll be asked {self._prompt_lead_minutes} minutes before "
+                f"calendar meetings with a join link.\n\n{note}",
+            )
+        self.statusBar().showMessage(
+            "Meeting prompts " + ("enabled" if checked else "disabled")
+        )
+
     def _on_calendar_configure(self):
         """Show the Google Calendar configuration dialog."""
         from gui.calendar_dialogs import CalendarConfigDialog
@@ -3674,6 +4047,7 @@ class TranscriptRecorderApp(QMainWindow):
             self._calendar_raw_events = []
             self._calendar_last_refreshed = None
             self._calendar_date_iso = None
+            self._sync_meeting_prompt()
             self.statusBar().showMessage("Signed out of Google Calendar")
             logger.info("Calendar: token deleted — signed out")
         except Exception as e:
@@ -4538,18 +4912,47 @@ class TranscriptRecorderApp(QMainWindow):
         else:
             self.statusBar().showMessage("Nothing to save (no messages or no recording)")
 
+    def _background_prompt_active(self) -> bool:
+        """True when closing the window should keep the app alive in the tray."""
+        return (
+            self._prompt_running
+            and hasattr(self, 'tray_icon')
+            and self.tray_icon.isVisible()
+        )
+
     def closeEvent(self, event):
         """Handle window close."""
+        if (
+            event.spontaneous()
+            and not self._quitting
+            and not self._closing
+            and self._background_prompt_active()
+        ):
+            event.ignore()
+            self.hide()
+            self.tray_icon.showMessage(
+                APP_NAME,
+                "Still running in the menu bar to prompt before meetings. "
+                "Use Quit from the menu bar icon to exit.",
+            )
+            logger.info("Window hidden to tray (meeting prompts active)")
+            return
+
         if self.is_recording:
             if not ThemedMessageDialog.question(
                 self,
                 "Recording in Progress",
                 "Recording is still in progress. Stop and exit?"
             ):
+                self._quitting = False
                 event.ignore()
                 return
             self._on_stop_recording()
             
+        self._stop_meeting_prompt()
+        if self._prompt_worker is not None and self._prompt_worker.isRunning():
+            self._prompt_worker.wait(3000)
+
         # Clean up chat worker before closing
         if self._chat_widget.is_chat_running():
             self._chat_widget.clear_chat()

@@ -977,6 +977,9 @@ class CalendarFetchWorker(QThread):
     target_date_iso:
         ISO-format date string (``YYYY-MM-DD``).  If ``None``, fetches
         today's events.
+    interactive:
+        If False, never opens the OAuth browser window; fails with an
+        error instead when sign-in is required (used for background refresh).
 
     Signals
     -------
@@ -993,10 +996,18 @@ class CalendarFetchWorker(QThread):
     auth_required = pyqtSignal()
     error = pyqtSignal(str)
 
-    def __init__(self, calendar_config, *, target_date_iso: Optional[str] = None, parent=None):
+    def __init__(
+        self,
+        calendar_config,
+        *,
+        target_date_iso: Optional[str] = None,
+        interactive: bool = True,
+        parent=None,
+    ):
         super().__init__(parent)
         self._config = calendar_config
         self._target_date_iso = target_date_iso
+        self._interactive = interactive
 
     def run(self):
         import datetime as _dt
@@ -1007,10 +1018,10 @@ class CalendarFetchWorker(QThread):
 
         try:
             # Notify UI that auth may open a browser
-            if not self._config.has_token():
+            if self._interactive and not self._config.has_token():
                 self.auth_required.emit()
 
-            creds = authenticate(self._config)
+            creds = authenticate(self._config, interactive=self._interactive)
 
             target_date = None
             if self._target_date_iso:

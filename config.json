@@ -14,6 +14,10 @@
     "enabled": false,
     "client_secret_path": ""
   },
+  "calendar_prompt": {
+    "enabled": false,
+    "lead_minutes": 2
+  },
   "chat": {
     "system_prompt": "You are a helpful assistant analyzing a meeting transcript. Respond in well-formatted markdown. Be concise and specific.",
     "cli_binary": "cortex",

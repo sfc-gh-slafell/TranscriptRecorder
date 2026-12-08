@@ -12,6 +12,7 @@ from PyQt6.QtCore import QDate, QSize, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QCalendarWidget,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -33,6 +34,7 @@ from gui.calendar_integration import (
 )
 from gui.constants import APP_SUPPORT_DIR, logger
 from gui.icons import IconManager
+from gui.meeting_prompt import MeetingCandidate
 
 
 class CalendarConfigDialog(QDialog):
@@ -580,3 +582,92 @@ class CalendarEventsDialog(QDialog):
         self._rebuild_list()
         self._refresh_btn.setEnabled(False)
         self.refresh_requested.emit(self._target_date.isoformat())
+
+
+# ---------------------------------------------------------------------------
+# Meeting start prompt
+# ---------------------------------------------------------------------------
+
+class MeetingPromptDialog(QDialog):
+    """Asks whether to start recording for an upcoming calendar meeting.
+
+    ``result_action`` is one of ``"start"``, ``"snooze"`` or ``"skip"``.
+    Closing the dialog without choosing counts as a snooze.
+    """
+
+    def __init__(
+        self,
+        candidate: MeetingCandidate,
+        sources: List[tuple],
+        *,
+        snooze_minutes: int,
+        parent: Optional[QWidget] = None,
+    ):
+        """*sources* is a list of ``(source_key, display_name)`` pairs."""
+        super().__init__(parent)
+        self.result_action = "snooze"
+        self.setWindowTitle("Start transcript?")
+        self.setModal(True)
+        self.setMinimumWidth(420)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 16)
+        layout.setSpacing(10)
+
+        title = QLabel(candidate.name)
+        title.setWordWrap(True)
+        title.setStyleSheet("font-size: 15px; font-weight: 600;")
+        layout.addWidget(title)
+
+        local_start = candidate.start.astimezone()
+        when = QLabel(
+            f"{local_start.strftime('%I:%M %p').lstrip('0')}  \u2022  "
+            f"{candidate.platform_name}"
+        )
+        when.setObjectName("secondary_label")
+        layout.addWidget(when)
+
+        question = QLabel("Start the transcript recorder for this meeting?")
+        question.setWordWrap(True)
+        layout.addWidget(question)
+
+        self._source_combo: Optional[QComboBox] = None
+        if len(sources) > 1:
+            row = QHBoxLayout()
+            row.addWidget(QLabel("Source:"))
+            self._source_combo = QComboBox()
+            for key, display in sources:
+                self._source_combo.addItem(display, key)
+            row.addWidget(self._source_combo, stretch=1)
+            layout.addLayout(row)
+        self._single_source_key = sources[0][0] if sources else None
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btns.addStretch()
+
+        skip_btn = QPushButton("Skip this meeting")
+        skip_btn.clicked.connect(lambda: self._finish("skip"))
+        btns.addWidget(skip_btn)
+
+        snooze_btn = QPushButton(f"Snooze {snooze_minutes} min")
+        snooze_btn.clicked.connect(lambda: self._finish("snooze"))
+        btns.addWidget(snooze_btn)
+
+        start_btn = QPushButton("Start recording")
+        start_btn.setProperty("class", "primary")
+        start_btn.setDefault(True)
+        start_btn.clicked.connect(lambda: self._finish("start"))
+        btns.addWidget(start_btn)
+
+        layout.addLayout(btns)
+
+    def selected_source_key(self) -> Optional[str]:
+        if self._source_combo is not None:
+            return self._source_combo.currentData()
+        return self._single_source_key
+
+    def _finish(self, action: str):
+        self.result_action = action
+        self.accept()

@@ -12,7 +12,7 @@ A macOS application that captures meeting transcripts and live captions using th
 - **Meeting Chat**: Interactive LLM chat with configurable CLI backend (Cortex, Claude, etc.) — ask questions about your transcript with streaming responses, persistent sessions, and markdown export
 - **Sources & Tools**: Extensible source-based architecture — download or create your own
 - **Meeting Details**: Add meeting name, notes, and timestamps to your recordings
-- **Google Calendar** (optional): Populate meeting details from your Google Calendar
+- **Google Calendar** (optional): Populate meeting details from your Google Calendar, and optionally get a prompt before meetings to start the transcript
 - **Screen Sharing Privacy**: Hide the app window from screen sharing and recordings
 - **Auto-Updates**: Check for and install updates directly from the app
 
@@ -362,6 +362,39 @@ Transcript Recorder can optionally integrate with Google Calendar to populate me
 
 > The calendar integration is entirely optional. The source dropdown remains enabled regardless of calendar configuration, so ad-hoc meetings can always be transcribed normally. The calendar menu is under **Integrations > Google Calendar**.
 
+### Meeting Prompts (Optional)
+
+Transcript Recorder can ask whether to start the transcript shortly before a calendar meeting, so you don't forget. Nothing is recorded until you click **Start recording**.
+
+**Prerequisites**: Google Calendar integration must be enabled and signed in (click the calendar button once to sign in). Prompts are off by default.
+
+**Turn it on**: **Integrations > Google Calendar > Prompt Before Meetings**.
+
+**What triggers a prompt**
+
+- A timed event (not all-day, not declined, not cancelled) with a join link: Zoom, Microsoft Teams, Google Meet, WebEx, or a Slack huddle. Links are read from the event's Google Meet / conference fields, location, and description. Text such as "Join Zoom Meeting" without a URL does not count.
+- A capture source for that platform is installed (for example `zoom`, `msteams`, `meet`). Events with no matching source never prompt.
+- The prompt appears **2 minutes before** the start (`calendar_prompt.lead_minutes`). If the app notices late (for example after waking from sleep), it still prompts until **5 minutes after** the start.
+- No prompt appears while a recording is already running.
+
+**The prompt**: the window is brought forward (a menu bar notification is also shown if the app was in the background) with three choices:
+
+| Choice | Result |
+|--------|--------|
+| **Start recording** | Prepares a new session for the meeting's source, fills in the meeting details from the event (same as picking it in the calendar dialog), and starts auto capture. If a session with content is already open, you are asked before it is replaced. |
+| **Snooze 5 min** | Asks again in 5 minutes, as long as that is still within 5 minutes after the start. Closing the prompt counts as a snooze. |
+| **Skip this meeting** | Never asks again for that occurrence. |
+
+If a platform has more than one installed source (for example Zoom and Zoom Captions), the prompt lets you choose which to use. Start requires macOS Accessibility permission; if it is missing you are told and nothing starts.
+
+**Keeping the app available**: prompts can only appear while Transcript Recorder is running. While prompts are enabled and the menu bar icon is available, clicking the window's close button hides the window and keeps the app running in the menu bar. Use **Quit** from the menu bar icon to exit. If the menu bar icon is unavailable, closing the window quits the app and prompts stop. The app is not started automatically at login.
+
+**Notes**
+
+- Today's events are refreshed every 10 minutes in the background and after the app wakes or the day changes. This refresh never opens a browser; if your Google sign-in has expired, prompts pause and the status bar asks you to sign in again.
+- Only events on the current calendar day are considered, so a meeting just after midnight is not seen until the day rolls over.
+- Signing out of Google Calendar or turning the setting off stops prompts and returns the close button to its normal behavior.
+
 ## Configuration
 
 The application configuration is stored at `~/Library/Application Support/TranscriptRecorder/config.json`. On first launch, a default config is copied from the app bundle.
@@ -382,6 +415,10 @@ The application configuration is stored at `~/Library/Application Support/Transc
   "google_calendar": {
     "enabled": false,
     "client_secret_path": ""
+  },
+  "calendar_prompt": {
+    "enabled": false,
+    "lead_minutes": 2
   },
   "chat": {
     "system_prompt": "You are a helpful assistant analyzing a meeting transcript. Respond in well-formatted markdown. Be concise and specific.",
@@ -410,6 +447,8 @@ The application configuration is stored at `~/Library/Application Support/Transc
 | `client_settings.new_opens_window` | When `true`, pressing New while a session is active opens a new window instead of replacing the session |
 | `google_calendar.enabled` | Enable/disable the Google Calendar integration |
 | `google_calendar.client_secret_path` | Path to your Google OAuth `client_secret.json` file |
+| `calendar_prompt.enabled` | When `true` (and Google Calendar is signed in), prompt before calendar meetings that have a join link. Toggle from **Integrations > Google Calendar > Prompt Before Meetings** |
+| `calendar_prompt.lead_minutes` | Minutes before the start to show the prompt (default: 2, maximum 30) |
 | `chat.system_prompt` | System preamble prepended to every chat prompt |
 | `chat.cli_binary` | CLI executable name (default: `cortex`). Any CLI supporting `-p`, `--output-format stream-json` |
 | `chat.cli_extra_args` | Additional CLI flags as a JSON array |
@@ -422,7 +461,7 @@ The application configuration is stored at `~/Library/Application Support/Transc
 | `chat.max_history_messages` | Number of recent messages included in each prompt (default: 5) |
 | `chat.prompts` | Array of `{label, text}` prompt templates shown in the Prompts dropdown |
 
-You can change the log level from **Maintenance → Log Level** without editing the file. Use **Maintenance → Change Export Directory...** to move your export location. Use **Calendar → Setup Google Calendar** to set up Google Calendar integration.
+You can change the log level from **Maintenance → Log Level** without editing the file. Use **Maintenance → Change Export Directory...** to move your export location. Use **Integrations → Google Calendar → Configuration** to set up Google Calendar integration.
 
 ## Menu Reference
 
@@ -479,12 +518,13 @@ You can change the log level from **Maintenance → Log Level** without editing 
 | **Edit Chat Config...** | Opens a JSON editor for the `chat` section of `config.json` (CLI binary, model, system prompt, assistant name, prompts, export directory, auto-save, logging, history depth) |
 | **Save Chat** | Save the current chat conversation to a markdown file in the recording's `chats/` folder |
 
-### Calendar
+### Integrations > Google Calendar
 
 | Menu Item | Description |
 |-----------|-------------|
-| **Setup Google Calendar** | Set up Google Calendar integration (client secret path, enable/disable) |
+| **Configuration** | Set up Google Calendar integration (client secret path, enable/disable) |
 | **Sign Out** | Remove the stored Google OAuth token to sign out |
+| **Prompt Before Meetings** | Toggle: ask whether to start the transcript shortly before calendar meetings that have a join link (see [Meeting Prompts](#meeting-prompts-optional)) |
 
 ### Maintenance
 
@@ -558,6 +598,9 @@ pip install -r requirements.txt
 
 # Run without building
 python gui_app.py
+
+# Run the unit tests (standard library only)
+python -m unittest discover -s tests
 ```
 
 ### Utility Scripts

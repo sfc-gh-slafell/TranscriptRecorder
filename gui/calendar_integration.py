@@ -85,12 +85,15 @@ def calendar_config_from_dict(
 # Authentication
 # ---------------------------------------------------------------------------
 
-def authenticate(config: CalendarConfig) -> Any:
+def authenticate(config: CalendarConfig, interactive: bool = True) -> Any:
     """Authenticate with Google via OAuth2 and return Credentials.
 
     On first run (or after token expiry) this opens a browser window for
     consent.  The token is persisted at ``config.token_path`` so that
     subsequent calls succeed silently.
+
+    When *interactive* is False the browser flow is never started; a
+    ``RuntimeError`` is raised instead if sign-in is required.
 
     Raises ``RuntimeError`` on any failure.
     """
@@ -112,6 +115,8 @@ def authenticate(config: CalendarConfig) -> Any:
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
         else:
+            if not interactive:
+                raise RuntimeError("Google sign-in required")
             if not os.path.isfile(config.client_secret_path):
                 raise RuntimeError(
                     f"Client secret file not found: {config.client_secret_path}"
