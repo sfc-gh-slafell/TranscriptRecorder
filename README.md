@@ -18,7 +18,7 @@ A macOS application that captures meeting transcripts and live captions using th
 
 ## Requirements
 
-- **macOS 12.0 (Monterey)** or later
+- **macOS 14.4 (Sonoma)** or later
 - **Python 3.11+** (for running from source)
 - **Accessibility Permissions**: Required only for automated capture (not needed for manual recording)
 

@@ -180,6 +180,9 @@ OPTIONS = {
             'google_auth_oauthlib.flow',
             'googleapiclient',
             'googleapiclient.discovery',
+            # cryptography (via google-auth) loads cffi's native backend from
+            # its Rust extension, which py2app's import tracer cannot see.
+            '_cffi_backend',
         ],
         'packages': [
             'psutil',
@@ -262,7 +265,8 @@ OPTIONS = {
             'CFBundleShortVersionString': APP_VERSION,
             'NSPrincipalClass': 'NSApplication',
             'NSRequiresAquaSystemAppearance': False,
-            'LSMinimumSystemVersion': '12.0',
+            # Qt 6.12 binaries (PyQt6 6.12.x wheels) are built with minos 14.4
+            'LSMinimumSystemVersion': '14.4',
             'NSHighResolutionCapable': True,
             'LSApplicationCategoryType': 'public.app-category.productivity',
             'NSHumanReadableCopyright': 'Copyright © 2024 Transcript Recorder',

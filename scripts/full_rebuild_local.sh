@@ -85,9 +85,9 @@ echo ""
 
 # --- Step 3: Install dependencies (mirrors GitHub Action) ---
 echo "=== Step 3: Installing dependencies ==="
-python -m pip install --upgrade pip "setuptools<81"
+python -m pip install --upgrade pip setuptools
 pip install -r requirements.txt
-pip install py2app
+pip install py2app==0.28.10
 
 echo ""
 echo "Installed packages:"

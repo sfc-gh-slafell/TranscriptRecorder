@@ -1,20 +1,21 @@
 # Requirements for the GUI version of Transcript Recorder
 
 # Core macOS accessibility framework bindings
-pyobjc-core==11.0
-pyobjc-framework-ApplicationServices==11.0
-pyobjc-framework-Cocoa==11.0
-pyobjc-framework-CoreText==11.0
-pyobjc-framework-Quartz==11.0
+pyobjc-core==13.1
+pyobjc-framework-ApplicationServices==13.1
+pyobjc-framework-Cocoa==13.1
+pyobjc-framework-CoreText==13.1
+pyobjc-framework-Quartz==13.1
 
 # Process management
-psutil==7.0.0
+psutil==7.2.2
 
 # Async file operations
-aiofiles==24.1.0
+aiofiles==25.1.0
 
 # GUI framework (native-looking on macOS)
-PyQt6==6.7.0
+# PyQt6 6.12+ binaries require macOS 14.4 or later
+PyQt6==6.12.1
 
 # Google Calendar integration (optional — app works without these)
 google-auth>=2.0.0
